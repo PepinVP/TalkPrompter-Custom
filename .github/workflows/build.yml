@@ -1,0 +1,271 @@
+name: Build TalkPrompter Camera Installer
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Download original TalkPrompter source
+        uses: actions/checkout@v4
+        with:
+          repository: Sven-Bo/talkprompter
+          ref: main
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Apply minimal Camera Mode patch
+        shell: python
+        run: |
+          from pathlib import Path
+          root = Path('upstream/src/Teleprompter.App')
+
+          def replace_once(s, old, new):
+              if s.count(old) != 1:
+                  raise RuntimeError('Upstream source changed; expected exactly one match: ' + old[:100])
+              return s.replace(old, new, 1)
+
+          x = root / 'MainWindow.xaml'
+          s = x.read_text(encoding='utf-8-sig')
+          for old,new in [
+              ('<Border Grid.Row="1" Background="{DynamicResource Surface}"','<Border x:Name="CameraToolbar" Grid.Row="1" Background="{DynamicResource Surface}"'),
+              ('<Grid IsHitTestVisible="False">','<Grid x:Name="CameraReadingGuide" IsHitTestVisible="False">'),
+              ('<Rectangle Height="160" VerticalAlignment="Top"','<Rectangle x:Name="CameraTopFade" Height="160" VerticalAlignment="Top"'),
+              ('<Rectangle Height="190" VerticalAlignment="Bottom"','<Rectangle x:Name="CameraBottomFade" Height="190" VerticalAlignment="Bottom"'),
+              ('<Border VerticalAlignment="Bottom" HorizontalAlignment="Left" Margin="16,0,0,12"','<Border x:Name="CameraHeardStrip" VerticalAlignment="Bottom" HorizontalAlignment="Left" Margin="16,0,0,12"')]:
+              s = replace_once(s, old, new)
+          x.write_text(s, encoding='utf-8')
+
+          c = root / 'MainWindow.xaml.cs'
+          s = c.read_text(encoding='utf-8-sig')
+          s = replace_once(s, '    private bool _inCameraMode;', '''    private bool _inCameraMode;
+              private WindowState _cameraPreviousState;
+              private double _cameraMinWidth, _cameraMinHeight;
+              private Size _cameraLastSize = new Size(650, 130);
+              private ContextMenu? _cameraOldMenu;
+              private double CameraReadingLine(double viewport) => _inCameraMode ? 5.0 : viewport * ReadingFraction;''')
+          s = replace_once(s, '        Closing += OnClosing;', '''        PreviewMouseLeftButtonDown += OnCameraDrag;
+                  PreviewMouseWheel += OnCameraFontWheel;
+                  Closing += OnClosing;''')
+          start = s.index('    private void OnToggleCameraMode(object sender, RoutedEventArgs e)')
+          end = s.index('    // ----- Keyboard shortcuts -----',start)
+          s = s[:start] + '''    private void OnToggleCameraMode(object sender, RoutedEventArgs e)
+              {
+                  if (!_inCameraMode)
+                  {
+                      if (_isFullscreen) ToggleFullscreen();
+                      _cameraPreviousState = WindowState;
+                      _boundsBeforeCamera = WindowState == WindowState.Normal
+                          ? new Rect(Left, Top, ActualWidth, ActualHeight) : RestoreBounds;
+                      _topmostBeforeCamera = Topmost;
+                      _cameraMinWidth = MinWidth;
+                      _cameraMinHeight = MinHeight;
+                      Rect work = GetCurrentMonitorWorkArea();
+                      WindowState = WindowState.Normal;
+                      _inCameraMode = true;
+                      MenuToggle.IsChecked = false;
+                      SettingsToggle.IsChecked = false;
+                      CameraToolbar.Visibility = Visibility.Collapsed;
+                      CameraReadingGuide.Visibility = Visibility.Collapsed;
+                      CameraTopFade.Visibility = Visibility.Collapsed;
+                      CameraBottomFade.Visibility = Visibility.Collapsed;
+                      CameraHeardStrip.Opacity = 0;
+                      WindowStyle = WindowStyle.None;
+                      ResizeMode = ResizeMode.CanResize;
+                      System.Windows.Shell.WindowChrome.SetWindowChrome(this, new System.Windows.Shell.WindowChrome
+                      {
+                          CaptionHeight = 0, ResizeBorderThickness = new Thickness(5),
+                          GlassFrameThickness = new Thickness(0), CornerRadius = new CornerRadius(0),
+                          UseAeroCaptionButtons = false
+                      });
+                      MinWidth = 140;
+                      MinHeight = 45;
+                      Width = Math.Min(work.Width, _cameraLastSize.Width);
+                      Height = Math.Min(work.Height, _cameraLastSize.Height);
+                      Left = work.Left + (work.Width - Width) / 2;
+                      Top = work.Top;
+                      Topmost = true;
+                      TopmostToggle.IsChecked = true;
+                      _cameraOldMenu = ContextMenu;
+                      var menu = new ContextMenu();
+                      AddCameraMenu(menu, "Return to normal mode (Esc)", () => OnToggleCameraMode(this, new RoutedEventArgs()));
+                      AddCameraMenu(menu, "Start / stop", () => ViewModel.ToggleCommand.Execute(null));
+                      AddCameraMenu(menu, "Larger text (Ctrl + wheel)", () => ChangeCameraFont(4));
+                      AddCameraMenu(menu, "Smaller text (Ctrl + wheel)", () => ChangeCameraFont(-4));
+                      AddCameraMenu(menu, "Back to start", () => ViewModel.ResetPositionCommand.Execute(null));
+                      ContextMenu = menu;
+                  }
+                  else
+                  {
+                      _cameraLastSize = new Size(ActualWidth, ActualHeight);
+                      _inCameraMode = false;
+                      ContextMenu = _cameraOldMenu;
+                      System.Windows.Shell.WindowChrome.SetWindowChrome(this, null);
+                      WindowStyle = WindowStyle.SingleBorderWindow;
+                      ResizeMode = ResizeMode.CanResize;
+                      MinWidth = _cameraMinWidth;
+                      MinHeight = _cameraMinHeight;
+                      CameraToolbar.Visibility = Visibility.Visible;
+                      CameraReadingGuide.Visibility = Visibility.Visible;
+                      CameraTopFade.Visibility = Visibility.Visible;
+                      CameraBottomFade.Visibility = Visibility.Visible;
+                      CameraHeardStrip.Opacity = 1;
+                      Left = _boundsBeforeCamera.Left;
+                      Top = _boundsBeforeCamera.Top;
+                      Width = _boundsBeforeCamera.Width;
+                      Height = _boundsBeforeCamera.Height;
+                      Topmost = _topmostBeforeCamera;
+                      TopmostToggle.IsChecked = _topmostBeforeCamera;
+                      WindowState = _cameraPreviousState;
+                  }
+                  CameraToggle.IsChecked = _inCameraMode;
+                  Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+                  {
+                      UpdateCameraPadding(Scroller.ActualHeight);
+                      if (_currentRun is not null) HighlightAndScroll(ViewModel.CurrentTokenIndex);
+                      else _scroll?.SetTarget(0);
+                  }));
+              }
+
+              private static void AddCameraMenu(ContextMenu menu, string title, Action action)
+              {
+                  var item = new MenuItem { Header = title };
+                  item.Click += (_, _) => action();
+                  menu.Items.Add(item);
+              }
+
+              private void OnCameraDrag(object sender, MouseButtonEventArgs e)
+              {
+                  if (!_inCameraMode || (Keyboard.Modifiers & ModifierKeys.Shift) == 0) return;
+                  e.Handled = true;
+                  if (Mouse.LeftButton == MouseButtonState.Pressed) DragMove();
+              }
+
+              private void ChangeCameraFont(double delta)
+              {
+                  ViewModel.FontSize = Math.Clamp(ViewModel.FontSize + delta, 24, 120);
+                  Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+                  {
+                      if (_currentRun is not null) HighlightAndScroll(ViewModel.CurrentTokenIndex);
+                  }));
+              }
+
+              private void OnCameraFontWheel(object sender, MouseWheelEventArgs e)
+              {
+                  if (!_inCameraMode || (Keyboard.Modifiers & ModifierKeys.Control) == 0) return;
+                  ChangeCameraFont(e.Delta > 0 ? 4 : -4);
+                  e.Handled = true;
+              }
+
+              private void UpdateCameraPadding(double viewport)
+              {
+                  if (viewport <= 0) return;
+                  double top = CameraReadingLine(viewport);
+                  double side = _inCameraMode ? 8 : 24;
+                  Prompt.Padding = new Thickness(side, top, side, Math.Max(0, viewport - top));
+              }
+
+          ''' + s[end:]
+          s = replace_once(s, '            case Key.F11:\n                ToggleFullscreen();', '''            case Key.F11:
+                          if (_inCameraMode) OnToggleCameraMode(sender, e);
+                          ToggleFullscreen();''')
+          s = replace_once(s, '            case Key.Escape when _isFullscreen:', '''            case Key.Escape when _inCameraMode:
+                          OnToggleCameraMode(sender, e);
+                          e.Handled = true;
+                          break;
+                      case Key.Escape when _isFullscreen:''')
+          s = replace_once(s, 'double readingLine = viewport * ReadingFraction;', 'double readingLine = CameraReadingLine(viewport);')
+          a=s.index('        double top = viewport * ReadingFraction;', s.index('private void OnScrollerSizeChanged'))
+          b=s.index('        // Re-center the current word after a resize.', a)
+          s=s[:a]+'        UpdateCameraPadding(viewport);\n\n'+s[b:]
+          s = replace_once(s, '        bool maximized = _isFullscreen', '        bool maximized = _inCameraMode ? _cameraPreviousState == WindowState.Maximized : _isFullscreen')
+          c.write_text(s,encoding='utf-8')
+          # Keep upstream update from replacing the customized application.
+          v=root/'ViewModels/MainViewModel.cs'
+          s=v.read_text(encoding='utf-8-sig')
+          s=replace_once(s,'new UpdateService(InitialSettings.UpdateFeedUrl, InitialSettings.UpdateFeedToken)', 'new UpdateService(null)')
+          v.write_text(s,encoding='utf-8')
+          print('Camera patch applied successfully.')
+      - name: Build and run upstream core tests
+        shell: pwsh
+        run: |
+          dotnet test upstream/tests/Teleprompter.Core.Tests -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Publish Windows x64 with .NET included
+        shell: pwsh
+        run: |
+          dotnet publish upstream/src/Teleprompter.App/Teleprompter.App.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o "$env:GITHUB_WORKSPACE\publish"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path publish/TalkPrompter.exe)) { throw 'Missing executable' }
+          Copy-Item upstream/LICENSE publish/LICENSE-TalkPrompter.txt
+          git -C upstream rev-parse HEAD | Set-Content publish/Upstream-revision.txt
+          git -C upstream diff --output="$env:GITHUB_WORKSPACE\CameraMode.patch"
+      - name: Bundle English speech model
+        shell: pwsh
+        run: |
+          & ./upstream/scripts/Get-VoskModel.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force publish/models | Out-Null
+          Copy-Item upstream/models/vosk-model-small-en-us-0.15 publish/models/ -Recurse
+          if (!(Test-Path publish/models/vosk-model-small-en-us-0.15/am/final.mdl)) { throw 'Missing speech model' }
+          Invoke-WebRequest https://www.apache.org/licenses/LICENSE-2.0.txt -OutFile publish/LICENSE-Vosk-Apache-2.0.txt
+      - name: Create per-user installer
+        shell: pwsh
+        run: |
+          $iss = @'
+          [Setup]
+          AppId=TalkPrompter.CameraEdition
+          AppName=TalkPrompter Camera Edition (unofficial)
+          AppVersion=1.0
+          DefaultDirName={localappdata}\Programs\TalkPrompterCamera
+          DefaultGroupName=TalkPrompter Camera Edition
+          PrivilegesRequired=lowest
+          ArchitecturesAllowed=x64compatible
+          OutputDir=installer
+          OutputBaseFilename=TalkPrompter-Camera-Setup
+          Compression=lzma2
+          SolidCompression=yes
+          WizardStyle=modern
+          UninstallDisplayIcon={app}\TalkPrompter.exe
+          [Files]
+          Source: "publish\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+          [Tasks]
+          Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+          [Icons]
+          Name: "{userprograms}\TalkPrompter Camera Edition"; Filename: "{app}\TalkPrompter.exe"
+          Name: "{userdesktop}\TalkPrompter Camera Edition"; Filename: "{app}\TalkPrompter.exe"; Tasks: desktopicon
+          [Run]
+          Filename: "{app}\TalkPrompter.exe"; Description: "Launch TalkPrompter"; Flags: nowait postinstall skipifsilent
+          '@
+          Set-Content -Path CameraSetup.iss -Value $iss -Encoding utf8
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & $iscc CameraSetup.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path installer/TalkPrompter-Camera-Setup.exe)) { throw 'Missing installer' }
+          Get-FileHash installer/TalkPrompter-Camera-Setup.exe -Algorithm SHA256 | Format-List | Out-File installer/SHA256.txt
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: TalkPrompter-Installer
+          path: installer/*
+          if-no-files-found: error
+      - name: Upload source changes for review
+        uses: actions/upload-artifact@v4
+        with:
+          name: Source-changes
+          path: |
+            CameraMode.patch
+            publish/Upstream-revision.txt
+            CameraSetup.iss
+          if-no-files-found: error
