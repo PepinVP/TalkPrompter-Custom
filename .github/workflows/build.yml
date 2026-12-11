@@ -267,5 +267,11 @@ jobs:
           path: |
             CameraMode.patch
             publish/Upstream-revision.txt
+      - name: Upload Portable TalkPrompter
+        uses: actions/upload-artifact@v4
+        with:
+          name: TalkPrompter-Portable
+          path: publish/
+          if-no-files-found: error
             CameraSetup.iss
           if-no-files-found: error
